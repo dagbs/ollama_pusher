@@ -58,7 +58,7 @@ def _get_quant_from_filename(filename):
     else:
         raise ValueError("Invalid model file name")
 
-def do_quant(repo_id, filename, quant=None, latest=None, pre_clean=CLEAN_DEFAULT, post_clean=CLEAN_DEFAULT, deep_clean=DEEP_CLEAN_DEFAULT):
+def do_quant(repo_id, filename, quant=None, latest=None, pre_clean=CLEAN_DEFAULT, post_clean=CLEAN_DEFAULT, deep_clean=DEEP_CLEAN_DEFAULT, skip_push=False, interactive=False, include_readme=True):
     if quant is None:
         quant = _get_quant_from_filename(filename).lower()
     else:
@@ -71,10 +71,14 @@ def do_quant(repo_id, filename, quant=None, latest=None, pre_clean=CLEAN_DEFAULT
         latest = bool(latest)
     pre_clean = bool(pre_clean)
     post_clean = bool(post_clean)
+    skip_push = bool(skip_push) if skip_push else False
+    interactive = bool(interactive) if interactive else False
+    include_readme = bool(include_readme) if include_readme is not None else True
 
     ## WHAT DO WE HAVE?!?
     model_name = repo_id.split('/')[1].lower().replace('-gguf', '')
-    print('model_name> ' + OLLAMA_REPO_OWNER + '/' + model_name + ':' + quant)
+    model_name_with_namespace = OLLAMA_REPO_OWNER + '/' + model_name
+    print('model_name> ' + model_name_with_namespace + ':' + quant)
 
     # create build folder if it doesnt exist
     if not os.path.exists('build'):
@@ -90,79 +94,200 @@ def do_quant(repo_id, filename, quant=None, latest=None, pre_clean=CLEAN_DEFAULT
         except Exception as e:
             raise Exception('file not available?')
     modelfile = Template()
-    modelfile.set_model(os.path.abspath(os.path.join('build', filename)))
     modelfile.use_template('chatml')
 
     print('creating...')
-    for res in ollama.create(model=model_name + ':' + quant, modelfile=modelfile.get(), stream=True):
-        print(res['status'])
+    # Use absolute path for the GGUF file
+    model_path = os.path.abspath(os.path.join('build', filename))
 
-    print('copying...')
-    try:
-        ollama.copy(source=model_name + ':' + quant, destination=OLLAMA_REPO_OWNER + '/' + model_name + ':' + quant)
-    except Exception as e:
-        if 'already exists' in str(e):
-            print('already exists?')
-        else:
-            raise Exception(str(e))
+    # Create a temporary Modelfile
+    modelfile = Template()
+    modelfile.set_model(model_path)
+    modelfile.use_template('chatml')
 
-    if latest:
+    # Add README from HuggingFace model card if requested
+    if include_readme:
         try:
-            ollama.copy(source=model_name + ':' + quant, destination=OLLAMA_REPO_OWNER + '/' + model_name + ':latest')
+            print('fetching model card from HuggingFace...')
+            readme_path = hf_hub_download(repo_id=repo_id, filename='README.md', local_dir='build', local_dir_use_symlinks=False)
+            with open(readme_path, 'r', encoding='utf-8') as f:
+                readme_content = f.read()
+
+            # Create a concise description for the model
+            model_description = f"""# {model_name.title()} - {quant.upper()}
+
+This model was imported from HuggingFace: https://huggingface.co/{repo_id}
+
+Quantization: {quant.upper()}
+Original file: {filename}
+
+---
+
+{readme_content[:2000]}{'...' if len(readme_content) > 2000 else ''}
+
+For full documentation, visit: https://huggingface.co/{repo_id}
+"""
+            modelfile.set_readme(model_description)
+            print('✓ model card added')
+        except Exception as e:
+            print(f'⚠ could not fetch model card: {e}')
+            # Continue without README
+
+    modelfile_path = os.path.join('build', 'Modelfile')
+    with open(modelfile_path, 'w') as f:
+        f.write(modelfile.get())
+
+    # Use subprocess to call ollama CLI since the Python SDK doesn't support local GGUF files well
+    import subprocess
+    result = subprocess.run(
+        ['ollama', 'create', model_name + ':' + quant, '-f', modelfile_path],
+        capture_output=True,
+        text=True
+    )
+
+    if result.returncode != 0:
+        raise Exception(f'Failed to create model: {result.stderr}')
+
+    print(result.stdout)
+
+    # Interactive mode: ask user if they want to test before pushing
+    if interactive and not skip_push:
+        print('\n=== Model created successfully! ===')
+        print(f'You can test the model with: ollama run {model_name}:{quant}')
+        response = input('\nDo you want to push to the registry now? (y/n): ').strip().lower()
+        if response != 'y' and response != 'yes':
+            skip_push = True
+            print('\nSkipping push. To push later, run:')
+            print(f'  ollama cp {model_name}:{quant} {model_name_with_namespace}:{quant}')
+            print(f'  ollama push {model_name_with_namespace}:{quant}')
+            if latest:
+                print(f'  ollama cp {model_name}:{quant} {model_name_with_namespace}:latest')
+                print(f'  ollama push {model_name_with_namespace}:latest')
+
+    if skip_push:
+        if not interactive:  # Only print if not already printed in interactive mode
+            print('\n=== Model created successfully! ===')
+            print(f'Test the model locally with:')
+            print(f'  ollama run {model_name}:{quant}')
+            print(f'\nTo push to registry later, run:')
+            print(f'  ollama cp {model_name}:{quant} {model_name_with_namespace}:{quant}')
+            print(f'  ollama push {model_name_with_namespace}:{quant}')
+            if latest:
+                print(f'  ollama cp {model_name}:{quant} {model_name_with_namespace}:latest')
+                print(f'  ollama push {model_name_with_namespace}:latest')
+            print('===================================\n')
+    else:
+        print('copying...')
+        try:
+            ollama.copy(source=model_name + ':' + quant, destination=model_name_with_namespace + ':' + quant)
         except Exception as e:
             if 'already exists' in str(e):
                 print('already exists?')
             else:
                 raise Exception(str(e))
 
-    print('uploading...')
-    last_status = ''
-    for res in ollama.push(OLLAMA_REPO_OWNER + '/' + model_name + ':' + quant, stream=True):
-        if last_status != res['status']:
-            print(res['status'])
-            last_status = res['status']
-            
-    if latest:
+        if latest:
+            try:
+                ollama.copy(source=model_name + ':' + quant, destination=model_name_with_namespace + ':latest')
+            except Exception as e:
+                if 'already exists' in str(e):
+                    print('already exists?')
+                else:
+                    raise Exception(str(e))
+
+        print('uploading...')
         last_status = ''
-        for res in ollama.push(OLLAMA_REPO_OWNER + '/' + model_name + ':latest', stream=True):
+        for res in ollama.push(model_name_with_namespace + ':' + quant, stream=True):
             if last_status != res['status']:
                 print(res['status'])
                 last_status = res['status']
 
-    if post_clean:
-        print('deleting local temporary models...')
-        res = ollama.delete(model=model_name  +  ':'  + quant)
-        print(res)
-
         if latest:
-            try:
-                res = ollama.delete(model=OLLAMA_REPO_OWNER + '/' + model_name + ':latest')
-                print(res)
-            except Exception as e:
-                print(str(e))
+            last_status = ''
+            for res in ollama.push(model_name_with_namespace + ':latest', stream=True):
+                if last_status != res['status']:
+                    print(res['status'])
+                    last_status = res['status']
 
-        if deep_clean:
-            try:
-                res = ollama.delete(model=OLLAMA_REPO_OWNER + '/' + model_name +  ':'  + quant)
-                print(res)
-            except Exception as e:
-                print(str(e))
+    if post_clean:
+        # Only delete local models if we pushed them (not in skip_push mode)
+        if not skip_push:
+            print('deleting local temporary models...')
+            res = ollama.delete(model=model_name  +  ':'  + quant)
+            print(res)
 
-        print('deleting temporary models...')
+            if latest:
+                try:
+                    res = ollama.delete(model=model_name_with_namespace + ':latest')
+                    print(res)
+                except Exception as e:
+                    print(str(e))
+
+            if deep_clean:
+                try:
+                    res = ollama.delete(model=model_name_with_namespace +  ':'  + quant)
+                    print(res)
+                except Exception as e:
+                    print(str(e))
+
+        print('deleting temporary files...')
         shutil.rmtree('build', ignore_errors=True)
 
     print('done!')
 
 if __name__ == "__main__":
-    # INDIVIDUAL OPTION / FILE-BY-FILE
-    # syntax: python main.py <repo_id> <filename.gguf> (quant:str) (latest:bool) (pre_clean:bool) (post_clean:bool) (deep_clean:bool) 
-    # [basic]: python main.py dagbs/TinyDolphin-2.8-1.1b-GGUF TinyDolphin-2.8-1.1b.Q8_0.gguf
-    # - downloads and converts only the Q8_0 bit version
-    # [adv-quant]: python main.py dagbs/TinyDolphin-2.8-1.1b-GGUF TinyDolphin-2.8-1.1b.Q8_0.gguf Q8_0 True False True False
-    # - downloads and converts only the Q8_0 bit version, labels it as Q8_0 & latest, skips pre_cleaning (for easy resume), cleans after publish, but keeps model in local ollama instance
-    # main(*sys.argv[1:])
+    import argparse
 
-    # (DEFAULT) BULK OPTION / CONVERT ENTIRE REPO, FILE-BY-FILE
+    parser = argparse.ArgumentParser(
+        description='Download GGUF models from Hugging Face and publish to Ollama',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+Examples:
+  # Basic usage - auto-detect quant and push to registry
+  python main.py unsloth/Jan-nano-128k-GGUF Jan-nano-128k-Q4_K_M.gguf
+
+  # Test locally without pushing
+  python main.py unsloth/Jan-nano-128k-GGUF Jan-nano-128k-Q4_K_M.gguf --skip-push
+
+  # Interactive mode - prompt before pushing
+  python main.py unsloth/Jan-nano-128k-GGUF Jan-nano-128k-Q4_K_M.gguf --interactive
+        '''
+    )
+
+    parser.add_argument('repo_id', help='Hugging Face repository ID (e.g., unsloth/Jan-nano-128k-GGUF)')
+    parser.add_argument('filename', help='GGUF filename to download (e.g., Jan-nano-128k-Q4_K_M.gguf)')
+    parser.add_argument('--quant', default=None, help='Override quant tag (default: auto-detect from filename)')
+    parser.add_argument('--latest', type=lambda x: x.lower() in ['true', '1', 'yes'], default=None,
+                        help='Force tag as latest (default: auto-determined)')
+    parser.add_argument('--pre-clean', type=lambda x: x.lower() in ['true', '1', 'yes'], default=CLEAN_DEFAULT,
+                        help=f'Clean before processing (default: {CLEAN_DEFAULT})')
+    parser.add_argument('--post-clean', type=lambda x: x.lower() in ['true', '1', 'yes'], default=CLEAN_DEFAULT,
+                        help=f'Clean after processing (default: {CLEAN_DEFAULT})')
+    parser.add_argument('--deep-clean', type=lambda x: x.lower() in ['true', '1', 'yes'], default=DEEP_CLEAN_DEFAULT,
+                        help=f'Deep clean including remote models (default: {DEEP_CLEAN_DEFAULT})')
+    parser.add_argument('--skip-push', action='store_true',
+                        help='Skip pushing to registry (create model locally only)')
+    parser.add_argument('--interactive', action='store_true',
+                        help='Prompt before pushing to registry')
+    parser.add_argument('--no-readme', action='store_true',
+                        help='Do not include HuggingFace model card as README')
+
+    args = parser.parse_args()
+
+    do_quant(
+        args.repo_id,
+        args.filename,
+        quant=args.quant,
+        latest=args.latest,
+        pre_clean=args.pre_clean,
+        post_clean=args.post_clean,
+        deep_clean=args.deep_clean,
+        skip_push=args.skip_push,
+        interactive=args.interactive,
+        include_readme=not args.no_readme
+    )
+
+    # BULK OPTION / CONVERT ENTIRE REPO, FILE-BY-FILE (COMMENTED OUT)
     # downloads entire `https://huggingface.co/dagbs/TinyDolphin-2.8-1.1b-GGUF` repo, file-by-file, builds modefile for it, and publishes to ollama
     # python main.py dagbs/TinyDolphin-2.8-1.1b-GGUF
-    do_repo(*sys.argv[1:])    
+    # do_repo(*sys.argv[1:])
